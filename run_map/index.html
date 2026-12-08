@@ -1,0 +1,395 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>走行マップ</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+/*
+VOICE: 実験ノートのように淡々と。数字が主役。
+IDEA: 航空写真の上にラジコンの走った跡を重ねる計測ボード。
+PICTURE: 地図そのもの（実測線＝速度で色分け、予測線＝点線）。
+COLOUR and TYPE: 白地に濃い墨、速度は青→緑→黄→赤、予測はマゼンタ。Noto Sans JP。
+LAYOUT: 左に操作と表、右に地図。600px以下は縦積み。
+*/
+:root{color-scheme:light dark;--bg:light-dark(#fff,#111417);--ink:light-dark(#15181c,#e8eaed);--mute:light-dark(#646b73,#9aa1a9);--line:light-dark(#dde1e5,#2b3036);--pane:light-dark(#f5f7f8,#181c20);--acc:#0b5d63;--pred:#d1149b}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 "Noto Sans JP",system-ui,sans-serif;height:100vh;display:grid;grid-template-columns:minmax(0,430px) minmax(0,1fr)}
+aside{overflow:auto;border-right:1px solid var(--line);padding:14px 16px 40px}
+#map{height:100vh}
+h1{font-size:20px;margin:0 0 4px}
+h2{font-size:15px;margin:18px 0 6px;padding-top:12px;border-top:1px solid var(--line)}
+p.note{color:var(--mute);font-size:12.5px;margin:4px 0}
+label.file{display:inline-flex;align-items:center;gap:6px;min-height:40px;padding:0 14px;border:1px solid var(--acc);border-radius:6px;color:var(--acc);cursor:pointer;font-weight:600}
+label.file input{display:none}
+button{min-height:36px;padding:0 12px;border:1px solid var(--line);border-radius:6px;background:var(--pane);color:var(--ink);font:inherit;cursor:pointer}
+button.pri{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:600}
+select,input[type=number]{font:inherit;font-size:14px;padding:4px 6px;border:1px solid var(--line);border-radius:5px;background:var(--bg);color:var(--ink)}
+input[type=number]{width:76px;text-align:right}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:6px 0}
+.chk{display:flex;gap:6px;align-items:center;font-size:13px}
+table{border-collapse:collapse;width:100%;font-size:12.5px}
+th,td{padding:4px 5px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
+th:first-child,td:first-child{text-align:left}
+th{font-weight:600;color:var(--mute);font-size:12px}
+tr.sel td{background:light-dark(#e3f1f2,#16323a)}
+#runs tr{cursor:pointer}
+.scroll{overflow-x:auto}
+.f4{font-weight:700}.fx{color:var(--mute)}
+.pred{color:var(--pred);font-weight:600}
+.legend{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--mute)}
+.bar{height:8px;width:140px;border-radius:4px;background:linear-gradient(90deg,hsl(230,85%,50%),hsl(170,85%,40%),hsl(110,85%,40%),hsl(55,95%,48%),hsl(0,85%,50%))}
+textarea{width:100%;height:90px;font:12px/1.4 ui-monospace,monospace;border:1px solid var(--line);border-radius:5px;background:var(--bg);color:var(--ink)}
+.params{display:grid;grid-template-columns:1fr auto;gap:4px 8px;font-size:12.5px;align-items:center}
+.wpl{background:#fff;border:2px solid #111;border-radius:50%;width:20px;height:20px;font:700 11px/16px sans-serif;text-align:center;color:#111}
+.tag{font:600 11px/1.2 sans-serif;padding:2px 5px;border-radius:4px;color:#fff;white-space:nowrap}
+.leaflet-tooltip.sp{background:rgba(0,0,0,.72);color:#fff;border:0;font:600 11px/1.2 sans-serif;padding:2px 5px;box-shadow:none}
+.leaflet-tooltip.sp::before{display:none}
+.leaflet-tooltip.pp{background:rgba(209,20,155,.85);color:#fff;border:0;font:600 11px/1.2 sans-serif;padding:2px 5px;box-shadow:none}
+.leaflet-tooltip.pp::before{display:none}
+#drop{position:fixed;inset:0;background:rgba(11,93,99,.25);display:none;place-items:center;font-size:24px;color:#fff;z-index:9999}
+@media(max-width:800px){body{grid-template-columns:1fr;height:auto}#map{height:62vh;order:-1}aside{border:0}}
+</style>
+</head>
+<body>
+<aside>
+  <h1>走行マップ</h1>
+  <p class="note">Tera Term のログ（teraterm_*.log）を読み込むと、航空写真の上に走った跡を描きます。データはこのPCの中で読むだけで、どこにも送りません。</p>
+  <div class="row">
+    <label class="file">ログを開く<input id="logIn" type="file" accept=".log,.txt,.csv" multiple></label>
+    <label class="file">プログラムを開く<input id="prgIn" type="file" accept=".ino,.cpp,.c,.h,.txt"></label>
+  </div>
+  <p class="note" id="status">ファイルをこの画面にドラッグしても読み込めます。</p>
+
+  <h2>走行（セッション）</h2>
+  <p class="note">「WP run start」から止まるまでを1回の走行として数えています。行をクリックすると地図に出ます。</p>
+  <div class="scroll"><table id="runs"><thead><tr><th>#</th><th>点</th><th>周</th><th>時間</th><th>最高</th><th>Fix4</th><th>終わり方</th></tr></thead><tbody></tbody></table></div>
+
+  <h2>表示</h2>
+  <div class="row">
+    <label class="chk"><input type="checkbox" id="onlyF4"> Fix4 の区間だけ描く</label>
+    <label class="chk"><input type="checkbox" id="showLbl" checked> 通過速度のラベル</label>
+    <label class="chk"><input type="checkbox" id="showPred" checked> 予測線</label>
+  </div>
+  <div class="legend">0<span class="bar"></span><span id="vmaxL">27</span> km/h　<span style="color:var(--pred)">┅ 予測</span></div>
+
+  <h2>ウェイポイントごとの速度</h2>
+  <p class="note" id="wpNote">速度は「WPn reached / passed」が出た瞬間の Spd（km/h）です。<b>太字</b>は Fix=4（RTK Fix）のとき、灰色はそれ以外のときです。</p>
+  <div class="scroll"><table id="wpT"></table></div>
+
+  <h2>プログラムからの予測</h2>
+  <p class="note" id="prgNote">プログラムの #define と WP_INIT を読み、同じ制御（先読み・コーナー手前の減速）で走らせた計算です。車の曲がり方・加速・ブレーキは、ログから求めた値を使います。</p>
+  <div class="row">
+    <span>WP：</span><select id="wpSrc"><option value="run">選んだ走行の WP</option><option value="prg">プログラムの WP_INIT</option></select>
+    <span>周回</span><input type="number" id="laps" value="2" min="1" max="10" step="1">
+    <button class="pri" id="simBtn">予測する</button>
+  </div>
+  <details><summary>車のモデル（ログから求めた値）</summary>
+    <div class="params" id="params"></div>
+    <p class="note">曲がり方：ハンドル1%あたりの曲率（ログの Crs の変化と Steer から求めました）。加速：低速 約4.5 m/s²、高速ほど小さくなります。ブレーキ：約2.9 m/s²。GPS の遅れは考えていないため、実際の走りは予測より少し外側にふくらみます。</p>
+  </details>
+  <details><summary>プログラムを貼り付ける</summary>
+    <textarea id="prgTxt" placeholder="ここに .ino の中身を貼り付けて「予測する」"></textarea>
+  </details>
+  <div class="scroll" style="margin-top:8px"><table id="predT"></table></div>
+</aside>
+<div id="map"></div>
+<div id="drop">ここに落とす</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+{
+// ---------- 既定値（いただいたプログラムの値） ----------
+const DEF = {V_MAX_KMH:27,V_CORNER_KMH:12,CORNER_ANGLE_DEG:30,BRAKE_DECEL_INIT:2.5,SLOW_MARGIN_M:0.5,TURN_ERR_START_DEG:30,TURN_ERR_SPAN_DEG:60,
+  STEER_SLEW_PCT_S:600,LOOKAHEAD_MIN_M:1.5,LOOKAHEAD_TIME_S:0.3,WP_RADIUS_M:1.0,LAP_MODE:1,CTRL_PERIOD_MS:20};
+const DEF_WP = [[34.48281755,136.8252075],[34.48290158,136.8252282],[34.48294214,136.8252401],[34.48296468,136.8252009],[34.48292896,136.8251584],
+  [34.48289991,136.8250377],[34.48284095,136.8249987],[34.48277537,136.8249778],[34.48273221,136.8250776],[34.48275734,136.8251465]];
+const CAR = {k_per_pct:{v:0.0045,l:'曲率 / ハンドル1% [1/m]'},k_max:{v:0.33,l:'最大の曲率 [1/m]（半径約3m）'},a0:{v:4.5,l:'発進の加速 [m/s²]'},
+  vtop:{v:8.2,l:'最高速 [m/s]'},brake:{v:2.9,l:'ブレーキ [m/s²]'},kv:{v:3.0,l:'速さの合わせ方 [1/s]'},P:{v:0.7,l:'P（ログの値）'},bd:{v:6.0,l:'Brk（ログの値）'}};
+
+let prg = {def:{...DEF}, wp:DEF_WP.slice(), name:'既定（いただいたプログラム）'};
+let runs = [], cur = -1, predRes = null;
+
+// ---------- 地図 ----------
+const gsi = L.tileLayer('https://cyberjapandata.gsi.go.jp/xyz/seamlessphoto/{z}/{x}/{y}.jpg',{maxNativeZoom:18,maxZoom:22,attribution:'国土地理院 シームレス空中写真'});
+const esri = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',{maxNativeZoom:19,maxZoom:22,attribution:'Esri World Imagery'});
+const map = L.map('map',{layers:[gsi],maxZoom:22}).setView([34.48285,136.8251],20);
+L.control.layers({'地理院 航空写真':gsi,'Esri 航空写真':esri}).addTo(map);
+L.control.scale({imperial:false}).addTo(map);
+const gRun = L.layerGroup().addTo(map), gPred = L.layerGroup().addTo(map);
+
+// ---------- 道具 ----------
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const rad = d => d*Math.PI/180, deg = r => r*180/Math.PI;
+const norm = a => { while(a>180)a-=360; while(a<-180)a+=360; return a; };
+function scales(lat){const p=rad(lat);return {la:111132.92-559.82*Math.cos(2*p)+1.175*Math.cos(4*p),lo:111412.84*Math.cos(p)-93.5*Math.cos(3*p)+0.118*Math.cos(5*p)};}
+const SC = scales(34.4828);
+const brg = (a,b) => deg(Math.atan2((b[1]-a[1])*SC.lo,(b[0]-a[0])*SC.la));
+const dist = (a,b) => Math.hypot((b[1]-a[1])*SC.lo,(b[0]-a[0])*SC.la);
+const col = v => `hsl(${Math.round(230-230*Math.min(1,Math.max(0,v/27)))},85%,${v>14&&v<20?44:48}%)`;
+const f1 = x => (x==null||isNaN(x))?'–':x.toFixed(1);
+
+function cornerAngles(start,w,loop){
+  const n=w.length,a=[];
+  for(let i=0;i<n;i++){
+    if(!loop&&i===n-1){a.push(180);continue;}
+    const prev=i>0?w[i-1]:(loop?w[n-1]:start);
+    a.push(Math.abs(norm(brg(w[i],w[(i+1)%n])-brg(prev,w[i]))));
+  }
+  return a;
+}
+
+// ---------- ログを読む ----------
+function parseLog(text){
+  const lines=text.split(/\r?\n/);
+  let t=0, wps=[], lastRow=null, run=null, angles=null;
+  const out=[], rows=[];
+  const endRun=(why)=>{ if(run){ run.stop=lastRow; run.why=why; out.push(run); run=null; } };
+  for(const s of lines){
+    if(s.startsWith('#')){
+      const kv={}; for(const m of s.matchAll(/(\w+):(-?[\d.]+)/g)) kv[m[1]]=parseFloat(m[2]);
+      // Bluetooth の取りこぼしで途中が切れた行もあるので、緯度・経度が %.8f の形で最後まであるものだけ使う
+      if(!/Lat:-?\d+\.\d{8}, Lng:-?\d+\.\d{8}/.test(s)) continue;
+      const started=s.startsWith('#Started')&&!s.includes('#Stoped');
+      t += (kv.dt>0&&kv.dt<3000)?kv.dt/1000:0.2;
+      const r={t,lat:kv.Lat,lng:kv.Lng,v:kv.Spd??null,fix:kv.Fix??0,vt:kv.Vt,steer:kv.Steer,wp:kv.WP,mode:(s.match(/Mode:(\w)/)||[])[1],P:kv.P,brk:kv.Brk,started};
+      rows.push(r); lastRow=r;
+      if(run){
+        if(!started){ endRun('停止（5/0）'); }
+        else { if(!run.start) run.start=r; run.rows.push(r); }
+      }
+      continue;
+    }
+    let m;
+    if(m=s.match(/^WP(\d+) (recorded|added): (-?[\d.]+), (-?[\d.]+)/)){ const i=+m[1]-1; if(i===0) wps=[]; wps[i]=[+m[3],+m[4]]; wps.length=i+1; }
+    else if(m=s.match(/^\s+WP(\d+): (-?[\d.]+), (-?[\d.]+)/)){ const i=+m[1]-1; if(i===0) wps=[]; wps[i]=[+m[2],+m[3]]; }
+    else if(m=s.match(/^WP(\d+) removed/)){ wps.length=+m[1]-1; }
+    else if(/WP loaded from table|default WP loaded/.test(s)){ wps=prg.wp.slice(); }
+    else if(/All WP cleared/.test(s)){ wps=[]; }
+    else if(m=s.match(/^Corner angles:(.*)/)){ angles=[...m[1].matchAll(/WP\d+=(\d+)/g)].map(x=>+x[1]); }
+    else if(m=s.match(/^WP run start \((\d+) points\)/)){
+      endRun('次の走行');
+      run={n:+m[1],angles,wpsLog:wps.length===+m[1]?wps.slice():null,rows:[],ev:[],start:null,stop:null,why:''};
+    }
+    else if(run&&(m=s.match(/^WP(\d+) (reached|passed) \(closest ([\d.]+)/))){ run.ev.push({type:'wp',i:+m[1]-1,how:m[2],closest:+m[3],row:lastRow}); }
+    else if(run&&(m=s.match(/^Lap (\d+) done: ([\d.]+)/))){ run.ev.push({type:'lap',lap:+m[1],sec:+m[2],row:lastRow}); }
+    else if(run&&/All WP done/.test(s)){ endRun('全WP完了'); }
+    else if(run&&/Time limit|Fix lost/.test(s)){ endRun(s.trim()); }
+  }
+  endRun('ログの終わり');
+  // 速さが欠けた行は前後の平均で埋める
+  rows.forEach((r,i)=>{ if(r.v==null){ const a=rows[i-1],b=rows[i+1]; r.v=a&&b&&a.v!=null&&b.v!=null?(a.v+b.v)/2:(a?.v??b?.v??0); r.vfill=true; } });
+  return out.filter(r=>r.rows.length>2);
+}
+
+// WP の座標を決める: ログに記録 → プログラムの表（角度が合えば）→ 通過位置から推定
+function resolveWps(r){
+  if(r.wpsLog){ r.wps=r.wpsLog; r.wpSrc='ログに記録された座標'; return; }
+  if(prg.wp.length===r.n&&r.angles){
+    const a=cornerAngles(r.start?[r.start.lat,r.start.lng]:prg.wp[0],prg.wp,!!prg.def.LAP_MODE);
+    const ok=a.every((x,i)=>i===0||Math.abs(x-r.angles[i])<=3);
+    if(ok){ r.wps=prg.wp.slice(); r.wpSrc='プログラムの WP_INIT（曲がる角度が一致）'; return; }
+  }
+  const w=[];
+  for(const e of r.ev) if(e.type==='wp'&&!w[e.i]&&e.row) w[e.i]=[e.row.lat,e.row.lng];
+  r.wps=w; r.wpSrc='通過した位置から推定（正確な座標はログにありません）'; r.est=true;
+}
+
+function addFiles(texts){
+  // 同じログの途中までのコピー（Tera Term の追記）は1つにまとめる
+  texts.sort((a,b)=>b.text.length-a.text.length);
+  const keep=[]; for(const x of texts) if(!keep.some(k=>k.text.startsWith(x.text))) keep.push(x);
+  runs=[]; for(const k of keep) for(const r of parseLog(k.text)){ r.file=k.name; runs.push(r); }
+  runs.forEach(resolveWps);
+  for(const r of runs){
+    const rs=r.rows; r.dur=rs.at(-1).t-rs[0].t; r.vmax=Math.max(...rs.map(x=>x.v));
+    r.f4=rs.filter(x=>x.fix===4).length/rs.length; r.laps=r.ev.filter(e=>e.type==='lap').length;
+    if(rs[0].P!=null) r.P=rs[0].P; if(rs[0].brk!=null) r.brk=rs[0].brk;
+  }
+  const skipped=texts.length-keep.length;
+  $('status').textContent=`${keep.map(k=>k.name).join('、')} を読み込みました。走行 ${runs.length} 回。`+(skipped?`（${skipped} 個は他のログに含まれていたので重ねていません）`:'');
+  drawRuns(); select(runs.length?runs.length-1:-1);
+}
+
+// ---------- 一覧 ----------
+function drawRuns(){
+  $('runs').tBodies[0].innerHTML=runs.map((r,i)=>`<tr data-i="${i}" class="${i===cur?'sel':''}"><td>${i+1}</td><td>${r.n}</td><td>${r.laps}</td><td>${r.dur.toFixed(1)}s</td><td>${r.vmax.toFixed(1)}</td><td>${Math.round(r.f4*100)}%</td><td>${esc(r.why)}</td></tr>`).join('')
+   || '<tr><td colspan="7" class="fx">まだログがありません</td></tr>';
+}
+$('runs').addEventListener('click',e=>{const tr=e.target.closest('tr[data-i]'); if(tr) select(+tr.dataset.i);});
+
+function select(i){
+  cur=i; drawRuns(); gRun.clearLayers(); predRes=null; gPred.clearLayers();
+  if(i<0){ $('wpT').innerHTML=''; $('predT').innerHTML=''; return; }
+  const r=runs[i];
+  if(r.P!=null) CAR.P.v=r.P; if(r.brk!=null) CAR.bd.v=r.brk; drawParams();
+  drawRun(r); simulate();
+  const b=L.latLngBounds(r.rows.map(x=>[x.lat,x.lng])); r.wps.forEach(w=>w&&b.extend(w)); map.fitBounds(b,{padding:[30,30],maxZoom:21});
+}
+
+function drawRun(r){
+  gRun.clearLayers();
+  const only=$('onlyF4').checked, rs=r.rows;
+  // 速度で色分けした線（Fix4 は実線、それ以外は灰色の点線）
+  for(let k=1;k<rs.length;k++){
+    const a=rs[k-1],b=rs[k], f4=a.fix===4&&b.fix===4;
+    if(only&&!f4) continue;
+    L.polyline([[a.lat,a.lng],[b.lat,b.lng]],f4?{color:col((a.v+b.v)/2),weight:5,opacity:.95}:{color:'#888',weight:3,dashArray:'4 4',opacity:.9}).addTo(gRun)
+      .bindTooltip(`${f1(b.v)} km/h / Fix${b.fix} / ${(b.t-rs[0].t).toFixed(1)}s`,{sticky:true});
+  }
+  // WP
+  r.wps.forEach((w,i)=>{ if(!w) return;
+    L.circle(w,{radius:prg.def.WP_RADIUS_M,color:'#fff',weight:1,fillOpacity:.12}).addTo(gRun);
+    L.marker(w,{icon:L.divIcon({className:'',html:`<div class="wpl" style="${r.est?'border-style:dashed':''}">${i+1}</div>`,iconSize:[20,20],iconAnchor:[10,10]})}).addTo(gRun);
+  });
+  // 通過した瞬間の速度
+  if($('showLbl').checked) for(const e of r.ev){ if(e.type!=='wp'||!e.row) continue; const x=e.row;
+    L.circleMarker([x.lat,x.lng],{radius:4,color:'#000',weight:1,fillColor:col(x.v),fillOpacity:1}).addTo(gRun)
+      .bindTooltip(`WP${e.i+1} ${f1(x.v)}${x.fix===4?'':' (F'+x.fix+')'}`,{permanent:true,direction:'right',className:'sp',offset:[6,0]});
+  }
+  const tag=(row,txt,bg)=>L.marker([row.lat,row.lng],{icon:L.divIcon({className:'',html:`<span class="tag" style="background:${bg}">${txt}</span>`,iconAnchor:[-6,22]})}).addTo(gRun);
+  if(r.start){ L.circleMarker([r.start.lat,r.start.lng],{radius:7,color:'#fff',weight:2,fillColor:'#1a9e3a',fillOpacity:1}).addTo(gRun); tag(r.start,`START ${f1(r.start.v)} km/h F${r.start.fix}`,'#1a9e3a'); }
+  if(r.stop){ L.circleMarker([r.stop.lat,r.stop.lng],{radius:7,color:'#fff',weight:2,fillColor:'#c62828',fillOpacity:1}).addTo(gRun); tag(r.stop,`STOP ${f1(r.stop.v)} km/h F${r.stop.fix}`,'#c62828'); }
+  drawWpTable(r);
+}
+
+function cell(row,extra){ if(!row) return '<td class="fx">–</td>';
+  return `<td class="${row.fix===4?'f4':'fx'}" title="Fix${row.fix}${extra?' / '+extra:''}">${f1(row.v)}${row.fix===4?'':' <small>F'+row.fix+'</small>'}</td>`; }
+
+function drawWpTable(r){
+  // 周ごとに WP の通過速度を並べる
+  const laps=[[]]; for(const e of r.ev){ if(e.type==='lap') laps.push([]); else if(e.type==='wp') laps.at(-1)[e.i]=e; }
+  if(!laps.at(-1).some(Boolean)&&laps.length>1) laps.pop();
+  const pr=predRes&&(predRes.wps===r.wps||(r.wps.length===predRes.wps.length&&r.wps.every((q,i)=>q&&dist(q,predRes.wps[i])<0.05)))&&predRes.ev, L1=laps.length;
+  let h=`<thead><tr><th></th>${laps.map((_,k)=>`<th>${k+1}周目</th>`).join('')}<th class="pred">予測</th><th>最接近</th></tr></thead><tbody>`;
+  h+=`<tr><td>START</td>${cell(r.start,'発進')}${'<td></td>'.repeat(L1-1)}<td class="pred">0.0</td><td></td></tr>`;
+  for(let i=0;i<r.n;i++){
+    const p=pr&&pr.find(e=>e.i===i);
+    const cl=laps.map(l=>l[i]?l[i].closest.toFixed(2):'').filter(Boolean).join(' / ');
+    h+=`<tr><td>WP${i+1}${r.angles&&r.angles[i]>=prg.def.CORNER_ANGLE_DEG?' <small class="fx">'+r.angles[i]+'°</small>':''}</td>${laps.map(l=>cell(l[i]&&l[i].row,l[i]&&(l[i].how+' '+l[i].closest+'m'))).join('')}<td class="pred">${p?f1(p.v*3.6):'–'}</td><td class="fx">${cl}</td></tr>`;
+  }
+  h+=`<tr><td>STOP</td>${'<td></td>'.repeat(L1-1)}${cell(r.stop,r.why)}<td></td><td class="fx">${esc(r.why)}</td></tr>`;
+  const lt=r.ev.filter(e=>e.type==='lap').map(e=>e.sec.toFixed(2)+'s').join('、');
+  $('wpT').innerHTML=h+'</tbody>';
+  $('wpNote').innerHTML=`走行 #${cur+1}（${esc(r.file)}）。WP の座標：${esc(r.wpSrc)}。${lt?'周回タイム：'+lt+'。':''}<br>速度の単位は km/h です。値は「WPn reached / passed」が出た瞬間の Spd です。<b>太字</b>は Fix=4（RTK Fix）のとき、灰色は F5（Float）などそれ以外のときです。`;
+}
+
+// ---------- プログラムを読む ----------
+function parseProgram(txt,name){
+  const code=txt.split('\n').filter(l=>!/^\s*\/\//.test(l)).join('\n');
+  const def={...DEF}; for(const m of code.matchAll(/#define\s+(\w+)\s+\(?\s*(-?[\d.]+)/g)) if(m[1] in def) def[m[1]]=parseFloat(m[2]);
+  const blk=code.match(/WP_INIT\s*\[\s*\]\s*\[\s*2\s*\]\s*=\s*\{([\s\S]*?)\}\s*;/);
+  const wp=blk?[...blk[1].matchAll(/\{\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\}/g)].map(m=>[+m[1],+m[2]]):prg.wp;
+  prg={def,wp,name};
+  $('prgNote').innerHTML=`<b>${esc(name)}</b> を読み込みました（WP ${wp.length}点、直線 ${def.V_MAX_KMH} km/h、コーナー ${def.V_CORNER_KMH} km/h、先読み ${def.LOOKAHEAD_MIN_M} m、${def.LAP_MODE?'周回する':'最後の点で止まる'}）。`;
+  runs.forEach(resolveWps); if(cur>=0) select(cur); else simulate();
+}
+
+// ---------- 予測（プログラムの制御を移したもの） ----------
+function lookBrg(p,leg,w,idx,look,loop){
+  // Lookahead_bearing と同じ考え方（メートル座標で計算）
+  const xy=q=>[(q[1]-p[1])*SC.lo,(q[0]-p[0])*SC.la], n=w.length;
+  const [ax,ay]=xy(leg),[bx,by]=xy(w[idx]); const sx=bx-ax,sy=by-ay,s2=sx*sx+sy*sy;
+  let t=s2>1e-4?(-ax*sx-ay*sy)/s2:0; t=Math.max(0,Math.min(1,t));
+  let cx=ax+t*sx,cy=ay+t*sy,ex=bx,ey=by,k=idx,steps=0,remain=look,tx=ex,ty=ey;
+  for(;;){ const dx=ex-cx,dy=ey-cy,d=Math.hypot(dx,dy);
+    if(remain<=d){ if(d>1e-3){tx=cx+dx*remain/d;ty=cy+dy*remain/d;}else{tx=ex;ty=ey;} break; }
+    if((k>=n-1&&!loop)||++steps>=n){tx=ex;ty=ey;break;}
+    remain-=d;cx=ex;cy=ey;k=(k+1)%n;[ex,ey]=xy(w[k]); }
+  return deg(Math.atan2(tx,ty));
+}
+function cornerV(a,vm,vc,D){ if(a<D.CORNER_ANGLE_DEG) return vm; if(a>=90) return vc; return vc+(vm-vc)*(90-a)/(90-D.CORNER_ANGLE_DEG); }
+
+function simulate(){
+  gPred.clearLayers(); $('predT').innerHTML='';
+  const D=prg.def, r=runs[cur], useRun=$('wpSrc').value==='run'&&r;
+  const okRun=useRun&&r.wps.length===r.n&&r.wps.every(Boolean);
+  const w=okRun?r.wps:prg.wp; if(w.length<2) return;
+  if(useRun&&!okRun) $('predT').innerHTML='<caption style="caption-side:top;text-align:left;color:#c62828">この走行は WP の座標がそろっていないため、プログラムの WP_INIT で予測しています。</caption>';
+  const loop=!!D.LAP_MODE, laps=Math.max(1,Math.min(10,+$('laps').value||1));
+  const c=Object.fromEntries(Object.entries(CAR).map(([k,o])=>[k,o.v]));
+  let p=r&&r.start?[r.start.lat,r.start.lng]:w[0].slice(); if(!r||!r.start){ p=[w[0][0]-(w[1][0]-w[0][0])*0.3,w[0][1]-(w[1][1]-w[0][1])*0.3]; }
+  const ang=cornerAngles(p,w,loop), n=w.length, vm=D.V_MAX_KMH/3.6, vc=D.V_CORNER_KMH/3.6, dt=0.02;
+  let dir=brg(p,w[0]), v=0, st=0, idx=0, leg=p.slice(), t=0, lap=0, minD=1e9, lastEv=0, gpsT=0, fdir=dir;
+  const path=[[p[0],p[1],0]], ev=[];
+  while(t<240){
+    // 到達判定は GPS と同じ 0.2 秒ごと
+    if(t>=gpsT){ gpsT+=0.2;
+      const wx=(w[idx][1]-p[1])*SC.lo, wy=(w[idx][0]-p[0])*SC.la, d=Math.hypot(wx,wy); minD=Math.min(minD,d);
+      if(v*3.6>=3) fdir=dir;
+      const lx=(w[idx][1]-leg[1])*SC.lo, ly=(w[idx][0]-leg[0])*SC.la;
+      if(d<D.WP_RADIUS_M||lx*wx+ly*wy<=0){
+        ev.push({i:idx,lap,v,t,closest:minD,lat:p[0],lng:p[1],how:d<D.WP_RADIUS_M?'reached':'passed'});
+        minD=1e9; leg=w[idx].slice(); idx++; lastEv=t;
+        if(idx>=n){ if(loop){ idx=0; lap++; if(lap>=laps) break; } else break; }
+      }
+      if(t-lastEv>25) { ev.push({stuck:true,i:idx,t}); break; }
+    }
+    // 操舵
+    const look=D.LOOKAHEAD_MIN_M+D.LOOKAHEAD_TIME_S*v, b=lookBrg(p,leg,w,idx,look,loop), err=norm(fdir-b);
+    let stT=Math.max(-100,Math.min(100,-err*c.P*D.LOOKAHEAD_MIN_M/look)); if(v*3.6<1) stT=0;
+    const ss=D.STEER_SLEW_PCT_S*dt; st+=Math.max(-ss,Math.min(ss,stT-st));
+    // 目標速度
+    let vt=vm, along=dist(p,w[idx]);
+    for(let m=0;m<=3;m++){ let j=idx+m; if(j>=n){ if(!loop) break; j-=n; }
+      if(m>0){ const jp=j===0?n-1:j-1; along+=dist(w[jp],w[j]); }
+      const vcn=cornerV(ang[j],vm,vc,D); if(vcn>=vm) continue;
+      vt=Math.min(vt,Math.sqrt(vcn*vcn+2*c.bd*Math.max(0,along-D.SLOW_MARGIN_M))); }
+    const e=Math.abs(err); if(e>D.TURN_ERR_START_DEG){ const k=Math.min(1,(e-D.TURN_ERR_START_DEG)/D.TURN_ERR_SPAN_DEG); vt=Math.min(vt,vm-(vm-vc)*k); }
+    // 車の動き（ログから求めたモデル）
+    const amax=c.a0*Math.max(0,1-v/c.vtop); const a=Math.max(-c.brake,Math.min(amax,c.kv*(vt-v)));
+    v=Math.max(0,v+a*dt);
+    const kc=Math.max(-c.k_max,Math.min(c.k_max,c.k_per_pct*st));
+    dir=norm(dir+deg(kc*v*dt));
+    p=[p[0]+v*Math.cos(rad(dir))*dt/SC.la, p[1]+v*Math.sin(rad(dir))*dt/SC.lo];
+    t+=dt; if(Math.round(t/dt)%5===0) path.push([p[0],p[1],v]);
+  }
+  path.push([p[0],p[1],v]);
+  predRes={ev:ev.filter(e=>!e.stuck&&e.lap===0),all:ev,t,wps:w};
+  if($('showPred').checked){
+    L.polyline(path.map(q=>[q[0],q[1]]),{color:'#d1149b',weight:3,dashArray:'6 6',opacity:.95}).addTo(gPred);
+    for(const e of ev){ if(e.stuck) continue; if(e.lap!==0) continue;
+      L.circleMarker([e.lat,e.lng],{radius:3,color:'#d1149b',fillOpacity:1}).addTo(gPred)
+        .bindTooltip(`予 WP${e.i+1} ${f1(e.v*3.6)}`,{permanent:true,direction:'left',className:'pp',offset:[-6,0]}); }
+    if(!r||w!==r.wps) w.forEach((q,i)=>L.marker(q,{icon:L.divIcon({className:'',html:`<div class="wpl" style="border-color:#d1149b">${i+1}</div>`,iconSize:[20,20],iconAnchor:[10,10]})}).addTo(gPred));
+  }
+  // 予測の表
+  const lapT=[]; let t0=0; for(const e of ev) if(!e.stuck&&e.i===n-1){ lapT.push(e.t-t0); t0=e.t; }
+  let h=`<thead><tr><th>予測</th>${[...Array(laps)].map((_,k)=>`<th>${k+1}周目 km/h</th>`).join('')}<th>最接近 m</th></tr></thead><tbody>`;
+  for(let i=0;i<n;i++){ h+=`<tr><td>WP${i+1} <small class="fx">${Math.round(ang[i])}°</small></td>`;
+    for(let k=0;k<laps;k++){ const e=ev.find(x=>!x.stuck&&x.i===i&&x.lap===k); h+=`<td class="pred">${e?f1(e.v*3.6):'–'}</td>`; }
+    const e=ev.find(x=>!x.stuck&&x.i===i&&x.lap===0); h+=`<td class="fx">${e?e.closest.toFixed(2)+(e.how==='passed'?' 通過':''):''}</td></tr>`; }
+  h+=`<tr><td>周回タイム</td>${[...Array(laps)].map((_,k)=>`<td class="pred">${lapT[k]?lapT[k].toFixed(2)+'s':'–'}</td>`).join('')}<td></td></tr>`;
+  const st2=ev.find(e=>e.stuck);
+  $('predT').innerHTML=$('predT').innerHTML+h+'</tbody>'+(st2?`<caption style="caption-side:bottom;color:#c62828;text-align:left">WP${st2.i+1} にたどり着けず回り続ける予測です（曲がりきれない配置かもしれません）。</caption>`:'');
+  if(r) drawWpTable(r);
+}
+
+function drawParams(){
+  $('params').innerHTML=Object.entries(CAR).map(([k,o])=>`<label for="c_${k}">${o.l}</label><input type="number" id="c_${k}" step="any" value="${o.v}">`).join('');
+}
+$('params').addEventListener('change',e=>{const k=e.target.id.slice(2); if(CAR[k]){ CAR[k].v=parseFloat(e.target.value)||0; simulate(); }});
+
+// ---------- 入力 ----------
+const readAll=fs=>Promise.all([...fs].map(f=>f.text().then(text=>({name:f.name,text}))));
+$('logIn').addEventListener('change',async e=>{ addFiles(await readAll(e.target.files)); e.target.value=''; });
+$('prgIn').addEventListener('change',async e=>{ const f=e.target.files[0]; if(f){ const t=await f.text(); $('prgTxt').value=t; parseProgram(t,f.name);} e.target.value=''; });
+$('simBtn').addEventListener('click',()=>{ const t=$('prgTxt').value.trim(); if(t) parseProgram(t,'貼り付けたプログラム'); else simulate(); });
+['onlyF4','showLbl'].forEach(id=>$(id).addEventListener('change',()=>{ if(cur>=0) drawRun(runs[cur]); }));
+['showPred','wpSrc','laps'].forEach(id=>$(id).addEventListener('change',simulate));
+let dc=0;
+addEventListener('dragenter',e=>{e.preventDefault();dc++;$('drop').style.display='grid';});
+addEventListener('dragleave',()=>{ if(--dc<=0){dc=0;$('drop').style.display='none';} });
+addEventListener('dragover',e=>e.preventDefault());
+addEventListener('drop',async e=>{ e.preventDefault(); dc=0; $('drop').style.display='none';
+  const fs=[...e.dataTransfer.files], pr=fs.filter(f=>/\.(ino|cpp|c|h)$/i.test(f.name)), lg=fs.filter(f=>!pr.includes(f));
+  if(pr[0]){ const t=await pr[0].text(); $('prgTxt').value=t; parseProgram(t,pr[0].name); }
+  if(lg.length) addFiles(await readAll(lg)); });
+
+drawParams(); drawRuns(); simulate();
+}
+</script>
+</body>
+</html>
